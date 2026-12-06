@@ -41,7 +41,7 @@ out=$(go test -tags "$TAGS" -count=1 -v ./services/auth/pathops/ ./services/auth
   -run 'PathOps|TestSourceRepositoryToken|TestNoWebhookAuthority|TestParse|TestRepositoryTokenDetail|TestDeployKeyDetail|TestRepositoryRead')
 echo "$out" | grep -E -- '^--- (PASS|FAIL)'
 for t in TestSourceRepositoryToken TestNoWebhookAuthority TestParse TestAuthorizedIntegrationPathOps \
-  TestRepositoryTokenDetail TestDeployKeyDetail TestRepositoryRead TestParseRepositoryTokenAndDeployKey \
+  TestAuthorizedIntegrationPathOpsKeyRotation TestRepositoryTokenDetail TestDeployKeyDetail TestRepositoryRead TestParseRepositoryTokenAndDeployKey \
   TestReqBasicOrRevProxyAuthPathOps; do
   grep -q -- "--- PASS: $t " <<<"$out" || {
     echo "test: $t did not run and pass" >&2

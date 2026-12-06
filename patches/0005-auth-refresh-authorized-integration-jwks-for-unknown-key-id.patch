@@ -1,0 +1,513 @@
+From d2883c2ec5fe243cac15198d04c4d3ea26165d9d Mon Sep 17 00:00:00 2001
+From: PathOps <noreply@pathops.dev>
+Date: Sat, 5 Dec 2026 21:33:19 -0300
+Subject: [PATCH] auth: refresh an Authorized Integration's JWKS for an unknown
+ key ID
+
+An issuer that rotates its signing keys (the PathOps Cell's Dex, every
+6 hours by default) signs with its new key at once, while the JWKS
+cached here ([authorized_integration] CACHE_TTL, 10 minutes by default)
+lacks it: every token of the new key was refused until the cache
+expired.
+
+When the cached JWKS does not hold a token's key ID, the JWKS is fetched
+once more past the cache and the key is looked up once more. The fetch
+runs only after every check that precedes the JWKS upstream (the
+Authorized Integration of the token's issuer and audience, its claim
+rules, the issuer's metadata); the signature, algorithm and time checks
+still apply; a key still unknown, or a refresh that fails, refuses the
+token. Refreshes are bounded per JWKS URL: one at a time (concurrent
+callers wait for it, cache.MutexMap) and one per 30 seconds
+(AuthorizedIntegrationRefreshCooldown, whatever its outcome); within
+the cooldown a caller gets the cached JWKS. The cache TTL, the issuer's
+rotation and TLS verification of the issuer are unchanged.
+
+Limitation: a key the issuer publishes within the cooldown of an
+earlier refresh (or after a failed one) is accepted only once the
+cooldown has passed.
+---
+ services/auth/authorized_integration.go       |  47 ++-
+ .../auth/method/authorized_integration.go     |  64 ++--
+ ...uthorized_integration_jwks_pathops_test.go | 307 ++++++++++++++++++
+ 3 files changed, 397 insertions(+), 21 deletions(-)
+ create mode 100644 services/auth/method/authorized_integration_jwks_pathops_test.go
+
+diff --git a/services/auth/authorized_integration.go b/services/auth/authorized_integration.go
+index cf9260f..8946ea7 100644
+--- a/services/auth/authorized_integration.go
++++ b/services/auth/authorized_integration.go
+@@ -14,6 +14,7 @@ import (
+ 	"net/url"
+ 	"strings"
+ 	"sync"
++	"time"
+ 
+ 	auth_model "forgejo.org/models/auth"
+ 	"forgejo.org/models/db"
+@@ -129,6 +130,10 @@ func authorizedIntegrationCacheSetJSON(urlString string, buf []byte) {
+ }
+ 
+ func AuthorizedIntegrationFetchJSON[K any](urlString string, v *K) error {
++	return authorizedIntegrationFetchJSON(urlString, v, true)
++}
++
++func authorizedIntegrationFetchJSON[K any](urlString string, v *K, useCache bool) error {
+ 	parsedURL, err := url.Parse(urlString)
+ 	if err != nil {
+ 		return fmt.Errorf("failed parsing URL %q: %w", urlString, err)
+@@ -141,7 +146,7 @@ func AuthorizedIntegrationFetchJSON[K any](urlString string, v *K) error {
+ 	}
+ 
+ 	// Check our cache, save a remote HTTP interaction.
+-	if authorizedIntegrationCacheGetJSON(urlString, v) {
++	if useCache && authorizedIntegrationCacheGetJSON(urlString, v) {
+ 		return nil
+ 	}
+ 
+@@ -176,6 +181,46 @@ func AuthorizedIntegrationFetchJSON[K any](urlString string, v *K) error {
+ 	return nil
+ }
+ 
++// PathOps: an issuer that rotates its signing keys (Dex, every 6 hours by
++// default) signs with a new key at once, while the JWKS cached here (CacheTTL)
++// lacks it: every token of the new key would be refused until the cache
++// expires. AuthorizedIntegrationRefreshJSON fetches a document again past the
++// cache, for a JWT whose key ID the cached JWKS does not hold, and stores it
++// in the cache. At most one such fetch per URL runs at a time (callers wait
++// for it) and at most one per AuthorizedIntegrationRefreshCooldown: within
++// the cooldown, whatever its outcome, a caller gets the cached document (the
++// previous refresh's, or a normal cached fetch), so JWTs with unknown key IDs
++// cannot make the issuer be queried without bound. A key the issuer
++// publishes is accepted at most a cooldown after a refresh that preceded it.
++var (
++	AuthorizedIntegrationRefreshCooldown = 30 * time.Second
++
++	authorizedIntegrationRefreshLocks cache.MutexMap
++	authorizedIntegrationRefreshMu    sync.Mutex
++	authorizedIntegrationRefreshLast  = map[string]time.Time{}
++)
++
++// AuthorizedIntegrationRefreshJSON fills v with the document at urlString
++// fetched past the cache (refreshed true), or, within the cooldown of the last
++// refresh of that URL, with the cached one (refreshed false).
++func AuthorizedIntegrationRefreshJSON[K any](urlString string, v *K) (refreshed bool, err error) {
++	defer authorizedIntegrationRefreshLocks.Lock(urlString)()
++
++	now := time.Now()
++	authorizedIntegrationRefreshMu.Lock()
++	last, seen := authorizedIntegrationRefreshLast[urlString]
++	inCooldown := seen && now.Sub(last) < AuthorizedIntegrationRefreshCooldown
++	if !inCooldown {
++		authorizedIntegrationRefreshLast[urlString] = now
++	}
++	authorizedIntegrationRefreshMu.Unlock()
++
++	if inCooldown {
++		return false, AuthorizedIntegrationFetchJSON(urlString, v)
++	}
++	return true, authorizedIntegrationFetchJSON(urlString, v, false)
++}
++
+ type MissingFieldError struct {
+ 	Field string
+ }
+diff --git a/services/auth/method/authorized_integration.go b/services/auth/method/authorized_integration.go
+index 6eab08d..915895f 100644
+--- a/services/auth/method/authorized_integration.go
++++ b/services/auth/method/authorized_integration.go
+@@ -160,28 +160,28 @@ func (a *AuthorizedIntegration) Verify(req *http.Request, w http.ResponseWriter,
+ 				return nil, fmt.Errorf("error when fetching JWKS from %s: %w", oidcConfig.JwksURI, err)
+ 			}
+ 
+-			availableKeyIDs := make([]string, 0, len(keys.Keys))
+-			for _, key := range keys.Keys {
+-				if key["kid"] == keyID {
+-					alg, algPresent := key["alg"] // "alg" is an optional field
+-					if algPresent && alg != t.Method.Alg() {
+-						return nil, fmt.Errorf("kid %q doesn't match expected algorithm %s, was %v", keyID, t.Method.Alg(), key["alg"])
+-					}
+-
+-					use, usePresent := key["use"] // "use" is also an optional field
+-					if usePresent && use != "sig" {
+-						return nil, fmt.Errorf("kid %q isn't designated for signing usage, was %s", keyID, key["use"])
+-					}
+-
+-					pub, err := jwtx.ParseJWKToPublicKey(key)
+-					if err != nil {
+-						return nil, fmt.Errorf("failed to parse JWKS: %w", err)
+-					}
+-					return pub, nil
+-				}
++			pub, found, err := jwksKey(keys, keyID, t.Method.Alg())
++			if found || err != nil {
++				return pub, err
++			}
++			// PathOps: a key ID the cached JWKS does not hold may be the
++			// issuer's new key (a rotation): fetch the JWKS once more past the
++			// cache (bounded by AuthorizedIntegrationRefreshJSON) and look the
++			// key up once more. Every check above and the signature, time and
++			// algorithm checks of the parser still apply; a key still unknown
++			// refuses the token.
++			var fresh auth_service.AuthorizedIntegrationOpenIDKeys
++			if _, err := auth_service.AuthorizedIntegrationRefreshJSON(oidcConfig.JwksURI, &fresh); err != nil {
++				return nil, fmt.Errorf("error when refreshing JWKS from %s for key %q: %w", oidcConfig.JwksURI, keyID, err)
++			}
++			pub, found, err = jwksKey(fresh, keyID, t.Method.Alg())
++			if found || err != nil {
++				return pub, err
++			}
++			availableKeyIDs := make([]string, 0, len(fresh.Keys))
++			for _, key := range fresh.Keys {
+ 				availableKeyIDs = append(availableKeyIDs, fmt.Sprintf("%s", key["kid"]))
+ 			}
+-
+ 			return nil, fmt.Errorf("no key identified; JWT was signed with key %q, but JWKS only provided keys with IDs: %s", keyID, strings.Join(availableKeyIDs, ", "))
+ 		},
+ 		jwt.WithValidMethods(jwtx.ValidAsymmetricAlgorithms), // only asymetric algorithms, as JWKS must have a public key only
+@@ -245,6 +245,30 @@ func (a *AuthorizedIntegration) Verify(req *http.Request, w http.ResponseWriter,
+ 	}
+ }
+ 
++// jwksKey is the public key of keyID in keys (found), checked as upstream
++// checks it: its optional alg is the token's and its optional use is sig.
++func jwksKey(keys auth_service.AuthorizedIntegrationOpenIDKeys, keyID any, alg string) (pub any, found bool, err error) {
++	for _, key := range keys.Keys {
++		if key["kid"] != keyID {
++			continue
++		}
++		keyAlg, algPresent := key["alg"] // "alg" is an optional field
++		if algPresent && keyAlg != alg {
++			return nil, true, fmt.Errorf("kid %q doesn't match expected algorithm %s, was %v", keyID, alg, key["alg"])
++		}
++		use, usePresent := key["use"] // "use" is also an optional field
++		if usePresent && use != "sig" {
++			return nil, true, fmt.Errorf("kid %q isn't designated for signing usage, was %s", keyID, key["use"])
++		}
++		pub, err := jwtx.ParseJWKToPublicKey(key)
++		if err != nil {
++			return nil, true, fmt.Errorf("failed to parse JWKS: %w", err)
++		}
++		return pub, true, nil
++	}
++	return nil, false, nil
++}
++
+ // pathopsDelegation checks a token of the PathOps delegation issuer: its
+ // integration pins sub and azp (equality rules, so it binds one user and the
+ // Tenant CP), azp is the configured authorized party, the request is an API
+diff --git a/services/auth/method/authorized_integration_jwks_pathops_test.go b/services/auth/method/authorized_integration_jwks_pathops_test.go
+new file mode 100644
+index 0000000..84d0fad
+--- /dev/null
++++ b/services/auth/method/authorized_integration_jwks_pathops_test.go
+@@ -0,0 +1,307 @@
++// Copyright 2026 The Forgejo Authors. All rights reserved.
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++package method
++
++import (
++	"errors"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"path/filepath"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"forgejo.org/models/unittest"
++	"forgejo.org/modules/jwtx"
++	"forgejo.org/modules/setting"
++	"forgejo.org/modules/test"
++	"forgejo.org/services/auth"
++
++	mc "code.forgejo.org/go-chi/cache"
++	"github.com/golang-jwt/jwt/v5"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// rotatingIssuer is a JWT issuer whose published keys change (a key
++// rotation), whose JWKS endpoint can be unreachable, and that counts the
++// JWKS fetches that reach it.
++type rotatingIssuer struct {
++	mu        sync.Mutex
++	published []jwtx.SigningKey
++	signer    jwtx.SigningKey
++	down      bool
++	fetches   atomic.Int32
++}
++
++func (r *rotatingIssuer) publish(keys ...jwtx.SigningKey) {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	r.published = keys
++}
++
++func (r *rotatingIssuer) signWith(k jwtx.SigningKey) {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	r.signer = k
++}
++
++func (r *rotatingIssuer) setDown(down bool) {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	r.down = down
++}
++
++// RoundTrip counts the JWKS requests and fails them while the issuer is down
++// (connection refused: no response at all).
++type countingTransport struct {
++	issuer *rotatingIssuer
++	next   http.RoundTripper
++}
++
++func (c countingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
++	if strings.HasSuffix(req.URL.Path, "/.keys") {
++		c.issuer.fetches.Add(1)
++		c.issuer.mu.Lock()
++		down := c.issuer.down
++		c.issuer.mu.Unlock()
++		if down {
++			return nil, errors.New("dial tcp: connection refused")
++		}
++	}
++	return c.next.RoundTrip(req)
++}
++
++func newSigningKey(t *testing.T, name string) jwtx.SigningKey {
++	k, err := jwtx.InitAsymmetricSigningKey(filepath.Join(t.TempDir(), name+".priv"), "RS256")
++	require.NoError(t, err)
++	return k
++}
++
++// newRotationTester is an authorized integration tester with a real in-memory
++// cache (the cache TTL stays 10 minutes), an issuer publishing key A and
++// signing with it.
++func newRotationTester(t *testing.T, tweaks ...tweak) (*AuthorizedIntegrationTester, *rotatingIssuer, jwtx.SigningKey) {
++	keyA := newSigningKey(t, "a")
++	issuer := &rotatingIssuer{published: []jwtx.SigningKey{keyA}, signer: keyA}
++
++	c, err := mc.NewCacher(mc.Options{Adapter: "memory", Interval: 60})
++	require.NoError(t, err)
++	t.Cleanup(test.MockVariableValue(&auth.GetAuthorizedIntegrationCache, func() mc.Cache { return c }))
++	t.Cleanup(test.MockVariableValue(&setting.AuthorizedIntegration.CacheTTL, 10*time.Minute))
++
++	all := append([]tweak{
++		jwksTweak(func(keys *auth.AuthorizedIntegrationOpenIDKeys) {
++			issuer.mu.Lock()
++			defer issuer.mu.Unlock()
++			keys.Keys = nil
++			for _, k := range issuer.published {
++				jwk, err := k.ToJWK()
++				require.NoError(t, err)
++				jwk["use"] = "sig"
++				m := make(map[string]any, len(jwk))
++				for name, v := range jwk {
++					m[name] = v
++				}
++				keys.Keys = append(keys.Keys, m)
++			}
++		}),
++		jwtClientSignatureTweak(func() jwtx.SigningKey {
++			issuer.mu.Lock()
++			defer issuer.mu.Unlock()
++			return issuer.signer
++		}),
++	}, tweaks...)
++	ait := newAITester(t, all...)
++	t.Cleanup(ait.close)
++
++	inner := ait.testServer.Client()
++	client := &http.Client{Transport: countingTransport{issuer: issuer, next: inner.Transport}, Timeout: inner.Timeout}
++	t.Cleanup(test.MockVariableValue(&auth.GetAuthorizedIntegrationHTTPClient, func() *http.Client { return client }))
++	return ait, issuer, keyA
++}
++
++func requireAccepted(t *testing.T, output auth.MethodOutput) {
++	t.Helper()
++	requireOutput[*auth.AuthenticationSuccess](t, output)
++}
++
++func requireRefused(t *testing.T, output auth.MethodOutput, contains string) {
++	t.Helper()
++	err := requireOutput[*auth.AuthenticationAttemptedIncorrectCredential](t, output).Error
++	require.ErrorContains(t, err, contains)
++}
++
++func TestAuthorizedIntegrationPathOpsKeyRotation(t *testing.T) {
++	require.NoError(t, unittest.PrepareTestDatabase())
++
++	t.Run("a known key: the cached JWKS, no further fetch", func(t *testing.T) {
++		ait, issuer, _ := newRotationTester(t)
++		for range 3 {
++			requireAccepted(t, ait.bearerRequest())
++		}
++		assert.EqualValues(t, 1, issuer.fetches.Load())
++	})
++
++	t.Run("a rotation while the old JWKS is cached: the new key is accepted after one refresh", func(t *testing.T) {
++		ait, issuer, keyA := newRotationTester(t)
++		requireAccepted(t, ait.bearerRequest()) // caches JWKS [A]
++
++		keyB := newSigningKey(t, "b")
++		issuer.publish(keyA, keyB)
++		issuer.signWith(keyB)
++		requireAccepted(t, ait.bearerRequest())
++		assert.EqualValues(t, 2, issuer.fetches.Load(), "one refresh past the cache")
++
++		// The refreshed JWKS is cached: further tokens of B fetch nothing.
++		requireAccepted(t, ait.bearerRequest())
++		assert.EqualValues(t, 2, issuer.fetches.Load())
++	})
++
++	t.Run("tokens of an earlier key the issuer still publishes stay valid, with no fetch", func(t *testing.T) {
++		ait, issuer, keyA := newRotationTester(t)
++		requireAccepted(t, ait.bearerRequest())
++		keyB := newSigningKey(t, "b")
++		issuer.publish(keyA, keyB)
++		issuer.signWith(keyB)
++		requireAccepted(t, ait.bearerRequest())
++
++		issuer.signWith(keyA)
++		requireAccepted(t, ait.bearerRequest())
++		assert.EqualValues(t, 2, issuer.fetches.Load())
++	})
++
++	t.Run("concurrent requests after a rotation: one refresh, all accepted", func(t *testing.T) {
++		ait, issuer, keyA := newRotationTester(t)
++		requireAccepted(t, ait.bearerRequest())
++		keyB := newSigningKey(t, "b")
++		issuer.publish(keyA, keyB)
++		issuer.signWith(keyB)
++
++		const n = 16
++		tokens := make([]string, n)
++		for i := range tokens {
++			tokens[i] = ait.signedJWT()
++		}
++		var wg sync.WaitGroup
++		outputs := make([]auth.MethodOutput, n)
++		start := make(chan struct{})
++		for i := range n {
++			wg.Add(1)
++			go func() {
++				defer wg.Done()
++				<-start
++				req := httptest.NewRequest("GET", "https://forgejo.example.org", nil)
++				req.Header.Set("Authorization", "Bearer "+tokens[i])
++				outputs[i] = ait.ai.Verify(req, nil, nil)
++			}()
++		}
++		close(start)
++		wg.Wait()
++		for _, o := range outputs {
++			requireAccepted(t, o)
++		}
++		assert.EqualValues(t, 2, issuer.fetches.Load(), "the initial fetch and a single refresh")
++	})
++
++	t.Run("unknown key IDs do not query the issuer without bound", func(t *testing.T) {
++		ait, issuer, _ := newRotationTester(t)
++		requireAccepted(t, ait.bearerRequest())
++
++		issuer.signWith(newSigningKey(t, "never-published"))
++		for range 10 {
++			requireRefused(t, ait.bearerRequest(), "no key identified")
++		}
++		assert.EqualValues(t, 2, issuer.fetches.Load(), "one refresh within the cooldown")
++
++		// Past the cooldown, one more refresh (the bound is the cooldown).
++		defer test.MockVariableValue(&auth.AuthorizedIntegrationRefreshCooldown, time.Nanosecond)()
++		time.Sleep(time.Millisecond)
++		requireRefused(t, ait.bearerRequest(), "no key identified")
++		assert.EqualValues(t, 3, issuer.fetches.Load())
++	})
++
++	t.Run("an invalid signature of a known key: refused, no refresh", func(t *testing.T) {
++		ait, issuer, _ := newRotationTester(t)
++		token := ait.signedJWT()
++		parts := strings.Split(token, ".")
++		sig := []byte(parts[2])
++		sig[5] ^= 0x01
++		if sig[5] == '.' || sig[5] == '=' {
++			sig[5] = 'A'
++		}
++		req := httptest.NewRequest("GET", "https://forgejo.example.org", nil)
++		req.Header.Set("Authorization", fmt.Sprintf("Bearer %s.%s.%s", parts[0], parts[1], string(sig)))
++		output := ait.ai.Verify(req, nil, nil)
++		requireOutput[*auth.AuthenticationAttemptedIncorrectCredential](t, output)
++		assert.EqualValues(t, 1, issuer.fetches.Load())
++	})
++
++	t.Run("a new key's token signed by another key: refused after the refresh", func(t *testing.T) {
++		ait, issuer, keyA := newRotationTester(t)
++		requireAccepted(t, ait.bearerRequest())
++		keyB := newSigningKey(t, "b")
++		issuer.publish(keyA, keyB)
++		issuer.signWith(keyB)
++		token := ait.signedJWT() // kid B
++		other := newSigningKey(t, "other")
++		issuer.signWith(other)
++		forged := ait.signedJWT() // kid other
++		// B's header with other's payload and signature: B's key does not verify it.
++		bParts, oParts := strings.Split(token, "."), strings.Split(forged, ".")
++		req := httptest.NewRequest("GET", "https://forgejo.example.org", nil)
++		req.Header.Set("Authorization", fmt.Sprintf("Bearer %s.%s.%s", bParts[0], oParts[1], oParts[2]))
++		requireRefused(t, ait.ai.Verify(req, nil, nil), "verification error")
++	})
++
++	t.Run("expired, another issuer or another audience: refused", func(t *testing.T) {
++		expired, issuer, keyA := newRotationTester(t, claimTweak(func(c *flexibleClaims) {
++			c.ExpiresAt = jwt.NewNumericDate(time.Date(2026, time.January, 1, 12, 0, 0, 0, time.Local))
++		}))
++		keyB := newSigningKey(t, "b")
++		issuer.publish(keyA, keyB)
++		issuer.signWith(keyB) // a new key too: the refresh never bypasses the time checks
++		requireRefused(t, expired.bearerRequest(), "token is expired")
++
++		wrongAud, _, _ := newRotationTester(t, claimTweak(func(c *flexibleClaims) {
++			c.Audience = jwt.ClaimStrings{"https://forgejo.example.org/-/someone/authorized-integration/other"}
++		}))
++		requireRefused(t, wrongAud.bearerRequest(), "matching authorized_integration not found")
++
++		wrongIss, wi, _ := newRotationTester(t, claimTweak(func(c *flexibleClaims) {
++			c.Issuer = "https://issuer.invalid/api/actions"
++		}))
++		requireRefused(t, wrongIss.bearerRequest(), "matching authorized_integration not found")
++		assert.EqualValues(t, 0, wi.fetches.Load(), "no fetch before the integration and claims match")
++	})
++
++	t.Run("the issuer unreachable during the refresh: refused (never fail-open); cached keys still work", func(t *testing.T) {
++		ait, issuer, keyA := newRotationTester(t)
++		requireAccepted(t, ait.bearerRequest())
++		keyB := newSigningKey(t, "b")
++		issuer.publish(keyA, keyB)
++		issuer.setDown(true)
++
++		issuer.signWith(keyB)
++		requireRefused(t, ait.bearerRequest(), "error when refreshing JWKS")
++		issuer.signWith(keyA)
++		requireAccepted(t, ait.bearerRequest())
++
++		// Back, but within the cooldown of the failed refresh: still refused
++		// (the cooldown's limitation), with no fetch.
++		issuer.setDown(false)
++		issuer.signWith(keyB)
++		requireRefused(t, ait.bearerRequest(), "no key identified")
++		assert.EqualValues(t, 2, issuer.fetches.Load())
++
++		// Past the cooldown: refreshed and accepted.
++		defer test.MockVariableValue(&auth.AuthorizedIntegrationRefreshCooldown, time.Nanosecond)()
++		time.Sleep(time.Millisecond)
++		requireAccepted(t, ait.bearerRequest())
++		assert.EqualValues(t, 3, issuer.fetches.Load())
++	})
++}
+-- 
+2.53.0
+

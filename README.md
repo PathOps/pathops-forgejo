@@ -25,6 +25,10 @@ Current patch set:
   the configured OAuth2 source (the Cell's Dex) and offers no local form;
   Forgejo-local username/password sign-in is served only at the unlinked
   recovery route `/user/login/break-glass`, which does not depend on Dex.
+- `0005`: a bug fix (not specific to PathOps settings): an Authorized
+  Integration's JWKS is fetched again past the cache for a token whose key ID
+  the cached JWKS lacks, bounded per JWKS URL (see
+  [Issuer key rotation](#issuer-key-rotation-0005)).
 
 Without the PathOps settings, behavior is identical to upstream.
 
@@ -131,6 +135,38 @@ OAuth2 provider (it works while Dex is down) and exists only while
 never for automation. The OAuth2 sign-in and callback, auto-registration and
 account linking are upstream's. Without the setting, `/user/login` is upstream's
 and `/user/login/break-glass` is `404`.
+
+## Issuer key rotation (0005)
+
+The bug: the Cell's Dex rotates its signing keys every 6 hours and signs
+with the new key at once. Upstream caches an issuer's JWKS for
+`[authorized_integration] CACHE_TTL` (10 minutes) and looks a token's `kid`
+up only in that cached copy, so for up to 10 minutes after every rotation
+Forgejo refused every Tenant CP token (`GET /user` 401; a Tenant CP step
+waited for authorization with `tool_refused`).
+
+The fix, when the cached JWKS does not hold the token's `kid`:
+
+- the JWKS is fetched once more past the cache (the cache is updated) and
+  the key looked up once more; a key still unknown, or a refresh that fails,
+  refuses the token (never fail-open);
+- the refresh runs only after the checks that precede the JWKS upstream
+  (the Authorized Integration of the token's issuer and audience, its claim
+  rules, the issuer's metadata and algorithms); the signature, algorithm and
+  time checks of the token still apply; TLS to the issuer is verified as
+  before;
+- at most one refresh per JWKS URL runs at a time (concurrent requests wait
+  for it and then read the refreshed cache) and at most one per 30 seconds
+  (whatever its outcome): within that cooldown a request gets the cached
+  JWKS, so tokens with unknown key IDs cannot query the issuer without bound.
+
+Unchanged: the issuer's rotation period, the cache TTL, tokens of keys the
+JWKS still publishes (no fetch), and every token check.
+
+Limitations: a new key published within 30 seconds after an earlier refresh
+(or after a refresh that failed, Dex unreachable) is accepted only once the
+cooldown has passed; the cooldown is per Forgejo process (one replica in a
+PathOps Cell).
 
 ## Onboarding
 
